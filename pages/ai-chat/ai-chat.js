@@ -6,6 +6,8 @@ import hljs from 'highlight.js';
 import 'highlight.js/styles/atom-one-light.css';
 import { onLoad } from 'uview-ui/libs/mixin/mixin';
 import { uploadSingleSpeciallyFile } from "@/utils/uploadFile.js"
+// 跨端文件选择：App 端要用原生 Intent 唤起系统文件管理器，uni.chooseFile 在 App 上不生效
+import { chooseFileForUpload, isChooseCancel, cleanupChosenFile } from '@/utils/choose-file.js'
 import { openChatStream } from '@/utils/chat-socket.js';
 // 底部 tab 切换的进入动画：每次 onShow 重新算一次方向
 import { resolveTabEnterClass } from '@/utils/tab-transition.js';
@@ -127,61 +129,35 @@ export default {
       this.showRecentFilesList = !this.showRecentFilesList;
     },
     async handleUploadAttachment() {
-      let isLoadingShown = false; // 标记 Loading 是否已显示
+      // 上传接口是 Bearer 鉴权的，本地没 token 时这一趟注定 401，
+      // 而 401 会把用户踢回登录页，先拦下来别白跑
+      if (!uni.getStorageSync('token')) {
+        uni.showToast({ title: '请先登录后再上传附件', icon: 'none' });
+        setTimeout(() => uni.reLaunch({ url: '/pages/login/login' }), 800);
+        return;
+      }
       // 最大上传10MB的文件
       const MAX_FILE_SIZE = 10 * 1024 * 1024;
       try {
-        let filePath = '';
-        let fileName = '';
-        let fileSize = 0;
+        // 先收掉「+」菜单：App 端接下来会跳系统文件管理器，
+        // 菜单一直挂在下面会让人以为按钮没反应
+        this.closePlusMenu();
 
-        // #ifdef H5
-        // H5 端使用 chooseFile
-        const h5Res = await new Promise((resolve, reject) => {
-          uni.chooseFile({
-            count: 1,
-            extension: ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pdf', '.txt', '.jpg', '.png'],
-            success: resolve,
-            fail: reject
-          });
+        // 选择文件：各端差异（H5 / 微信 / App 原生选择器）全部收在 utils/choose-file.js 里。
+        // 以前这里是三段 #ifdef，App 分支被注释掉且没有任何提示，真机上点「上传附件」
+        // 就是静默 return —— 看起来像「唤不起文件系统」，其实是压根没调选择器。
+        const picked = await chooseFileForUpload({
+          count: 1,
+          extensions: ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.pdf', '.txt', '.jpg', '.png']
         });
-        if (h5Res && h5Res.tempFiles && h5Res.tempFiles.length > 0) {
-          filePath = h5Res.tempFiles[0].path;
-          fileName = h5Res.tempFiles[0].name;
-          fileSize = h5Res.tempFiles[0].size;
-        } else {
+
+        if (!picked || !picked.path) {
           return;
         }
-        // #endif
 
-        // #ifdef MP-WEIXIN
-        // 微信小程序使用 chooseMessageFile
-        const wxRes = await new Promise((resolve, reject) => {
-          uni.chooseMessageFile({
-            count: 1,
-            type: 'all',
-            success: resolve,
-            fail: reject
-          });
-        });
-        if (wxRes && wxRes.tempFiles && wxRes.tempFiles.length > 0) {
-          filePath = wxRes.tempFiles[0].path;
-          fileName = wxRes.tempFiles[0].name;
-          fileSize = wxRes.tempFiles[0].size;
-        } else {
-          return;
-        }
-        // #endif
-
-        // #ifdef APP-PLUS
-        // App 端简单处理，提示或使用 chooseImage (视具体需求而定，这里暂时提示)
-        // uni.showToast({ title: 'App端暂不支持此功能', icon: 'none' });
-        // return;
-        // #endif
-
-        if (!filePath) {
-          return;
-        }
+        const filePath = picked.path;
+        const fileName = picked.name;
+        const fileSize = picked.size;
 
         // 检查文件大小
         if (fileSize > MAX_FILE_SIZE) {
@@ -193,12 +169,19 @@ export default {
           return;
         }
 
-        // 只有在成功获取到文件路径后，才显示 Loading
-        showLoading('上传中...');
-        isLoadingShown = true;
+        // 调用单文件上传工具。
+        // 注意：第二个参数是 { token } 对象，不是文件名！
+        // 这里曾经写成 uploadSingleSpeciallyFile(filePath, fileName)，
+        // 于是请求头变成 Authorization: Bearer 报告.pdf，后端 HTTPBearer 一律 401，
+        // 401 又触发清登录态回登录页 —— 重新登录后再上传依旧 401，就是这个死循环。
+        // 不传第二个参数即可，工具内部会读本地缓存的 token。
+        // Loading 由 uploadSingleSpeciallyFile 内部统一开关，这里不再重复 show/hide，
+        // 否则引用计数会多算一次。
+        const uploadResult = await uploadSingleSpeciallyFile(filePath);
 
-        // 调用单文件上传工具
-        const uploadResult = await uploadSingleSpeciallyFile(filePath, fileName);
+        // App 端为了让 uni.uploadFile 能上传，先把 SAF 的 content:// 拷了一份到 _doc/upload/，
+        // 传完就删掉，避免反复测试把手机空间占满（H5 / 小程序此调用为空操作）
+        cleanupChosenFile(filePath);
 
         console.log('上传成功:', uploadResult);
 
@@ -209,29 +192,36 @@ export default {
 
         // TODO: 处理上传结果，保存到 this.attachedFiles
         if (this.attachedFiles) {
-          this.attachedFiles.push(uploadResult);
-          this.recentFiles.push(uploadResult);
+          // 后端没回 filename 时用本地选中的文件名兜底，避免气泡上显示 undefined
+          const file = Object.assign({}, uploadResult || {});
+          if (!file.filename) file.filename = fileName;
+          this.attachedFiles.push(file);
+          this.recentFiles.push(file);
         }
 
       } catch (err) {
         console.error('上传过程异常:', err);
 
-        // 1. 处理用户取消选择的情况
-        if (err.errMsg && (err.errMsg.includes('cancel') || err.errMsg.includes('fail cancel'))) {
+        // 1. 用户取消选择：静默返回
+        if (isChooseCancel(err)) {
           console.log('用户取消了文件选择');
-          return; // 直接返回，不执行后续的 hideLoading 和 toast
+          return;
         }
 
-        // 2. 处理其他真实错误
+        // 2. 鉴权失败（401 / 本地无 token）已经由 auth.js 统一提示并跳登录页，
+        //    这里再弹一句「上传失败」只会和它叠在一起，反而看不清真正原因
+        if (err.isAuthError) {
+          return;
+        }
+
+        // 3. 其他真实错误：把原因带出来（比如 App 端读文件失败），不要只丢一句「上传失败」
         uni.showToast({
-          title: '上传失败',
-          icon: 'none'
+          title: (err && (err.message || err.errMsg)) || '上传失败',
+          icon: 'none',
+          duration: 3000
         });
       } finally {
-        // 3. 只有当 Loading 真正显示过时，才执行 hideLoading
-        if (isLoadingShown) {
-          hideLoading();
-        }
+        // Loading 由 uploadSingleSpeciallyFile 内部负责开关，这里只收菜单
         this.closePlusMenu();
       }
     },
@@ -1375,6 +1365,18 @@ export default {
         if (m.role === 'assistant') {
           decorated.renderedHtml = this.renderMarkdownToHtml(m.content || '');
           decorated.feedback = '';
+
+          // 思考内容（reasoning_content）：后端持久化后才会出现在历史里。
+          // 现在 /chatMessage/get_by_session_id 并不返回该字段，所以这里先做兼容映射，
+          // 后端一旦补上 reasoning_content（或 reasoning），历史消息就能自动显示，
+          // 不需要再改前端。
+          const reasoningText = m.reasoning_content || m.reasoning || '';
+          decorated.reasoning = reasoningText;
+          // 历史消息默认收起：一屏里堆几段长思考会把正文挤没，用户点开再看
+          decorated.isReasoningExpanded = false;
+          decorated.reasoningTouched = false;
+          // 后端若存了思考耗时（毫秒）就用来显示「用时 N 秒」，没有就只显示「已深度思考」
+          decorated.reasoningMs = Number(m.reasoning_ms || m.reasoning_time || 0) || 0;
         }
         return decorated;
       });
