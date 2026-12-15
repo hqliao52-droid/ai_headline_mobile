@@ -8,8 +8,13 @@
  *   3) 正常流式返回
  *
  * 用法（需要 Node 22+，用内置 WebSocket，不依赖第三方包）：
- *   node scripts/probe-chat-ws.js --user-id=1 --session-id=1 --query="你好"
- *   node scripts/probe-chat-ws.js --user-id=1 --query="你好" --news-ids=12,13
+ *   node scripts/probe-chat-ws.js --token=<登录JWT> --user-id=1 --session-id=1 --query="你好"
+ *   node scripts/probe-chat-ws.js --token=<登录JWT> --user-id=1 --query="你好" --news-ids=12,13
+ *
+ * 2026-12-11 起首帧必须带 token（POST /user/login 响应 data.token），
+ * 缺失/无效/已拉黑会被 close(1008, 'unauthorized')；
+ * session_id 必须是 token 用户本人的会话，否则 close(1008, 'session forbidden')，
+ * 不传 --session-id 则由服务端自动新建会话。
  *
  * 退出码：0 = 收到正文；2 = 连上了但没收到正文；1 = 连不上/参数错误。
  */
@@ -20,6 +25,7 @@ const DEFAULT_TIMEOUT = 60000;
 
 function parseArgs(argv) {
     const options = {
+        token: '',
         userId: null,
         sessionId: null,
         query: '你好',
@@ -32,6 +38,9 @@ function parseArgs(argv) {
         const [key, ...rest] = arg.split('=');
         const value = rest.join('=');
         switch (key) {
+            case '--token':
+                options.token = value || '';
+                break;
             case '--user-id':
                 options.userId = Number(value);
                 break;
@@ -66,8 +75,13 @@ function short(text, max = 80) {
 
 function main() {
     const options = parseArgs(process.argv.slice(2));
+    if (!options.token) {
+        console.error('缺少 --token（登录接口 POST /user/login 响应里的 data.token），首帧不带 token 会被 1008 unauthorized 拒绝');
+        process.exitCode = 1;
+        return;
+    }
     if (!Number.isFinite(options.userId) || !options.userId) {
-        console.error('缺少 --user-id，例如：node scripts/probe-chat-ws.js --user-id=1 --query="你好"');
+        console.error('缺少 --user-id，例如：node scripts/probe-chat-ws.js --token=<JWT> --user-id=1 --query="你好"');
         process.exitCode = 1;
         return;
     }
@@ -79,15 +93,19 @@ function main() {
 
     const url = `${serverConfig.wsBaseURL}${CHAT_STREAM_PATH}`;
     const payload = {
+        token: options.token,
         query: options.query,
+        // user_id 仍必填，但服务端会用 token 身份强制覆盖，建议传 token 用户真实 id
         user_id: options.userId,
-        session_id: options.sessionId || 0,
         news_ids: options.newsIds,
         files: options.files,
     };
+    // session_id 传了必须是本人会话（否则 1008 session forbidden）；不传则服务端自动新建
+    if (options.sessionId) payload.session_id = options.sessionId;
 
     console.log(`[chat-ws] 目标：${url}`);
-    console.log(`[chat-ws] 发送：${JSON.stringify(payload)}`);
+    // token 脱敏：自检日志也不要泄露完整 JWT
+    console.log(`[chat-ws] 发送：${JSON.stringify({ ...payload, token: `${options.token.slice(0, 8)}…(${options.token.length}字符)` })}`);
 
     const socket = new WebSocket(url);
     let content = '';
@@ -152,7 +170,8 @@ function main() {
         console.log('     常见原因：');
         console.log('       1) 后端没有部署这个 websocket 路由（握手阶段会直接 403/404，日志里 code 多为 1006）');
         console.log('       2) 后端内部报错被 catch 掉了（看后端日志：LLM 密钥、Redis、checkpointer 是否正常）');
-        console.log(`       3) 关闭码 ${event.code}：1000=正常关闭但无内容，1008=ChatMsg 校验失败，1011=服务端异常`);
+        console.log(`       3) 关闭码 ${event.code}：1000=正常关闭但无内容，1011=服务端异常`);
+        console.log(`          1008 按 reason 区分：unauthorized=token 缺失/无效/已拉黑；session forbidden=会话不存在或非本人；invalid ChatMsg=首帧格式/必填字段问题`);
         process.exitCode = 2;
     });
 }

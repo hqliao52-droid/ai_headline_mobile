@@ -525,7 +525,8 @@ export default {
     },
 
     // 与后端建立聊天流：/chatMessage/ws/chat_with_ai
-    // 连接建立后先发一条 ChatMsg，随后逐帧接收 JSON：
+    // 连接建立后先发一条首帧（业务字段 + token，token 由 openChatStream 统一注入），
+    // 随后逐帧接收 JSON：
     //   analyzing / retrieving / reading -> 只更新状态文案
     //   generating                       -> 追加回答正文
     //   连接关闭                          -> 本轮结束（服务端不再补发 done 帧）
@@ -657,7 +658,17 @@ export default {
               that.$set(msg, 'renderedHtml', that.renderMarkdownToHtml(msg.content || ''));
             }
           }
-          uni.showToast({ title: (err && err.message) || '发送失败', icon: 'none' });
+          // WS 1008 session forbidden：会话不存在或不属于当前用户，
+          // 丢弃失效的本地会话 id，重新拉会话列表（initDefaultSession 会选最新会话或新建）
+          if (err && err.isSessionForbidden) {
+            that.currentSessionId = null;
+            that.messageList = [];
+            that.initDefaultSession();
+          }
+          // unauthorized 已由 handleAuthExpired 统一提示并跳登录页，不要再叠一条 toast
+          if (!(err && err.isAuthError)) {
+            uni.showToast({ title: (err && err.message) || '发送失败', icon: 'none' });
+          }
           that.scrollToBottom();
         }
       });
@@ -929,18 +940,38 @@ export default {
       return `${date.getMonth() + 1}月${date.getDate()}日`;
     },
 
-    // 会话列表的相对时间：当天 HH:mm，昨天「昨天」，更早 M月D日
-    formatSessionTime(value) {
+    // 会话分组标题：今天 / 昨天 / 前天 / M月D日 / YYYY年M月D日（跨年才带年份）
+    sessionGroupLabel(value) {
+      const date = this.parseMessageTime(value);
+      if (!date) return '更早';
+
+      const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const now = new Date();
+      const diffDays = Math.round((startOfDay(now) - startOfDay(date)) / 86400000);
+
+      if (diffDays <= 0) return '今天';
+      if (diffDays === 1) return '昨天';
+      if (diffDays === 2) return '前天';
+
+      const monthDay = `${date.getMonth() + 1}月${date.getDate()}日`;
+      // 去年的 12月3日 和今年的 12月3日 不能混成一个分组
+      return date.getFullYear() === now.getFullYear()
+        ? monthDay
+        : `${date.getFullYear()}年${monthDay}`;
+    },
+
+    // 会话项里补的时刻：只有「今天 / 昨天 / 前天」三组的标题不带时刻，才需要 HH:mm；
+    // 更早的分组标题已经是完整日期，再显示一遍日期就是重复信息
+    sessionClockText(value) {
       const date = this.parseMessageTime(value);
       if (!date) return '';
 
-      const pad = n => String(n).padStart(2, '0');
       const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
       const diffDays = Math.round((startOfDay(new Date()) - startOfDay(date)) / 86400000);
+      if (diffDays > 2) return '';
 
-      if (diffDays <= 0) return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-      if (diffDays === 1) return '昨天';
-      return `${date.getMonth() + 1}月${date.getDate()}日`;
+      const pad = n => String(n).padStart(2, '0');
+      return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
     },
     async loadUserInfo() {
       const userInfo = getUserInfo();
@@ -1177,17 +1208,21 @@ export default {
       }
 
       const groups = [];
-      let lastDateLabel = '';
+      let lastLabel = '';
 
       list.forEach(item => {
-        // 分组标签统一用「M月D日」，和列表项里的相对时间（10:34 / 昨天 / 11月23日）互补
-        const label = this.dateLabelOf(item.update_time || item.created_time) || '更早';
+        const rawTime = item.update_time || item.created_time;
+        const label = this.sessionGroupLabel(rawTime);
 
-        if (label !== lastDateLabel) {
-          groups.push({ label: label, items: [item] });
-          lastDateLabel = label;
+        // 时刻提前算好挂在副本上：模板里不用再解析一次时间，
+        // 没有时刻的项（更早的分组）直接不渲染那一行
+        const withTime = { ...item, _timeText: this.sessionClockText(rawTime) };
+
+        if (label !== lastLabel) {
+          groups.push({ label, items: [withTime] });
+          lastLabel = label;
         } else {
-          groups[groups.length - 1].items.push(item);
+          groups[groups.length - 1].items.push(withTime);
         }
       });
 

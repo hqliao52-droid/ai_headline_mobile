@@ -407,8 +407,8 @@ export default {
         }
 
         // 构建完整参数
+        // user_id 无需传：服务端从 token 解析并强制覆盖为当前登录用户
         const params = {
-          user_id: 0, // 实际项目中通常从登录信息获取，或者后端从Token解析，这里按示例填0
           max_push_amount: this.pushCount,
           is_enabled: 0, // 草稿状态通常设为未启用 (0)
           created_at: new Date().toISOString(),
@@ -428,6 +428,8 @@ export default {
         uni.hideLoading();
 
         if (res.code === 200 || res.code === '200') {
+          // 2026-12-11 起 insert_config 修复为单层 Result：res.data 直接是配置对象，
+          // 与 get_config / update_config 一致，不要再按旧 bug 形态取 res.data.data
           uni.showToast({ title: '草稿保存成功', icon: 'success' });
           // 可选：保存成功后返回上一页或刷新页面
           // setTimeout(() => { uni.navigateBack(); }, 1500);

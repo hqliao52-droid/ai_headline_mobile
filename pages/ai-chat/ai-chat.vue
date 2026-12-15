@@ -328,7 +328,8 @@
             >
               <view class="session-main">
                 <text class="session-topic">{{ session.session_topic || '未命名会话' }}</text>
-                <text class="session-time">{{ formatSessionTime(session.update_time || session.created_time) }}</text>
+                <!-- 只有「今天 / 昨天 / 前天」三组的标题不带时刻，这里才需要补 HH:mm -->
+                <text v-if="session._timeText" class="session-time">{{ session._timeText }}</text>
               </view>
               <view class="session-more" hover-class="session-more--hover" @click.stop="openSessionMenu(session)">
                 <view class="more-dots">
