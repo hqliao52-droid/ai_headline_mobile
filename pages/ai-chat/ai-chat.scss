@@ -225,6 +225,30 @@ $nav-h: 96rpx;
       align-items: flex-start;
     }
 
+    /* 用户消息中发送的图片预览：位于气泡上方、右对齐；多张自动换行 */
+    .user-image-list {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      max-width: 100%;
+      margin: 0 -6rpx 4rpx -6rpx;
+
+      .user-image {
+        flex: 0 0 auto;
+        width: 220rpx;
+        height: 220rpx;
+        margin: 0 6rpx 12rpx;
+        border-radius: 16rpx;
+        background-color: $fill;
+        box-shadow: 0 4rpx 16rpx rgba(22, 32, 46, 0.08);
+
+        &:only-child {
+          width: 320rpx;
+          height: 320rpx;
+        }
+      }
+    }
+
     .bubble {
       padding: 24rpx 28rpx;
       font-size: 30rpx;
@@ -939,17 +963,43 @@ $nav-h: 96rpx;
     margin-bottom: 10rpx;
 
     .attached-tag {
+      display: inline-flex;
+      align-items: center;
       max-width: 100%;
+      box-sizing: border-box;
       margin-right: 12rpx;
       margin-bottom: 8rpx;
-      padding: 8rpx 20rpx;
+      padding: 6rpx 10rpx 6rpx 20rpx;
       font-size: 24rpx;
+      line-height: 1.4;
       color: $brand;
       background-color: $brand-tint;
       border-radius: 24rpx;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+
+      .attached-tag__name {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .attached-tag__close {
+        flex: 0 0 32rpx;
+        width: 32rpx;
+        height: 32rpx;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin-left: 6rpx;
+        font-size: 26rpx;
+        line-height: 1;
+        color: $brand;
+        border-radius: 50%;
+      }
+
+      .attached-tag__close--hover {
+        background-color: rgba(41, 129, 240, 0.16);
+      }
     }
   }
 
@@ -1080,6 +1130,8 @@ $nav-h: 96rpx;
         flex-direction: column;
 
         .menu-item {
+          flex: 1;
+          min-height: 76rpx;
           display: flex;
           align-items: center;
           padding: 20rpx;
@@ -1109,11 +1161,14 @@ $nav-h: 96rpx;
         flex: 1.5;
         display: flex;
         flex-direction: column;
-        max-height: 400rpx;
+        height: 300rpx;
+        max-height: 300rpx;
+        box-sizing: border-box;
         margin-left: 20rpx;
         padding: 10rpx;
         border-radius: 16rpx;
         background-color: $fill;
+        overflow: hidden;
 
         .recent-file-header {
           display: flex;
@@ -1138,18 +1193,29 @@ $nav-h: 96rpx;
 
       .recent-file-list {
         flex: 1;
+        min-height: 0;
         overflow-y: auto;
 
         .rf-item {
           display: flex;
           align-items: center;
           padding: 15rpx 10rpx;
+          border-radius: 12rpx;
 
           &:active {
             background-color: rgba(22, 32, 46, 0.04);
           }
 
+          &.is-selected {
+            background-color: $brand-tint;
+
+            .rf-name {
+              color: $brand;
+            }
+          }
+
           .rf-icon {
+            flex: 0 0 auto;
             width: 32rpx;
             height: 32rpx;
             margin-right: 10rpx;
@@ -1157,11 +1223,21 @@ $nav-h: 96rpx;
           }
 
           .rf-name {
+            flex: 1;
+            min-width: 0;
             font-size: 26rpx;
             color: $text-1;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
+          }
+
+          .rf-check {
+            flex: 0 0 auto;
+            margin-left: 8rpx;
+            font-size: 24rpx;
+            font-weight: 600;
+            color: $brand;
           }
         }
 
@@ -1406,4 +1482,180 @@ $nav-h: 96rpx;
       }
     }
   }
+
+  /* ---- 「…」气泡菜单 ---- */
+  .session-menu-mask {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    // 只负责接住「点空白处收起」，不压暗页面
+    background-color: transparent;
+  }
+
+  .session-menu-popover {
+    position: absolute;
+    z-index: 30;
+    width: 208rpx;
+    box-sizing: border-box;
+    padding: 8rpx 0;
+    background-color: $card;
+    border-radius: 16rpx;
+    box-shadow: 0 8rpx 32rpx rgba(22, 32, 46, 0.16);
+    animation: session-menu-in 0.16s ease-out;
+
+    // 指向三个点的小三角：默认在气泡顶部（气泡在按钮下方时）
+    .session-menu-caret {
+      position: absolute;
+      top: -10rpx;
+      width: 20rpx;
+      height: 20rpx;
+      margin-left: -10rpx;
+      background-color: $card;
+      border-radius: 4rpx;
+      transform: rotate(45deg);
+      box-shadow: -2rpx -2rpx 8rpx rgba(22, 32, 46, 0.04);
+    }
+
+    // 气泡翻到按钮上方时，小三角移到气泡底部朝下指
+    &.is-up {
+      animation-name: session-menu-in-up;
+
+      .session-menu-caret {
+        top: auto;
+        bottom: -10rpx;
+        box-shadow: 2rpx 2rpx 8rpx rgba(22, 32, 46, 0.04);
+      }
+    }
+
+    .session-menu-item {
+      position: relative;
+      display: flex;
+      align-items: center;
+      height: 76rpx;
+      padding: 0 28rpx;
+      font-size: 28rpx;
+      color: $text-1;
+
+      & + .session-menu-item {
+        border-top: 1rpx solid $border;
+      }
+
+      &.is-danger {
+        color: #E5484D;
+      }
+    }
+
+    .session-menu-item--hover {
+      background-color: $fill;
+    }
+  }
+
+  /* 气泡菜单里的「…」高亮态 */
+  .drawer-body .session-item .session-more.is-open {
+    background-color: rgba(22, 32, 46, 0.06);
+
+    .more-dots .dot {
+      background-color: $brand;
+    }
+  }
+
+  /* ---- 重命名弹窗 ---- */
+  .rename-mask {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
+    background-color: rgba(22, 32, 46, 0.4);
+  }
+
+  .rename-dialog {
+    position: absolute;
+    // 居中在抽屉面板（宽 75%）上方，而不是整屏
+    top: 50%;
+    left: 37.5%;
+    z-index: 41;
+    width: 62%;
+    box-sizing: border-box;
+    padding: 32rpx 28rpx 24rpx;
+    background-color: $card;
+    border-radius: 24rpx;
+    box-shadow: 0 12rpx 40rpx rgba(22, 32, 46, 0.2);
+    transform: translate(-50%, -50%);
+
+    .rename-title {
+      text-align: center;
+      font-size: 32rpx;
+      font-weight: 600;
+      color: $text-1;
+    }
+
+    .rename-input-box {
+      margin-top: 28rpx;
+      padding: 0 20rpx;
+      border: 1rpx solid $border;
+      border-radius: 16rpx;
+      background-color: $page-bg;
+    }
+
+    .rename-input {
+      width: 100%;
+      height: 80rpx;
+      font-size: 28rpx;
+      color: $text-1;
+    }
+
+    ::v-deep .rename-placeholder {
+      font-size: 28rpx;
+      color: $text-3;
+    }
+
+    .rename-actions {
+      display: flex;
+      margin-top: 28rpx;
+
+      .rename-btn {
+        flex: 1;
+        height: 72rpx;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 16rpx;
+        font-size: 28rpx;
+      }
+
+      .rename-btn--cancel {
+        color: $text-2;
+        background-color: $fill;
+      }
+
+      .rename-btn--confirm {
+        margin-left: 20rpx;
+        color: #ffffff;
+        background-color: $brand;
+
+        &.is-disabled {
+          opacity: 0.6;
+        }
+      }
+
+      .rename-btn--hover {
+        opacity: 0.85;
+      }
+    }
+  }
+}
+
+@keyframes session-menu-in {
+  from { opacity: 0; transform: translateY(-8rpx) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes session-menu-in-up {
+  from { opacity: 0; transform: translateY(8rpx) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
 }

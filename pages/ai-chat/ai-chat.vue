@@ -1,5 +1,6 @@
 <template>
-  <view class="chat-page">
+  <!-- 页面任意位置点击都会冒泡到这里：点「+」和弹窗内部自己 stop，其余点击都会收起「+」菜单 -->
+  <view class="chat-page" @click="onPageClick">
     <!-- 顶部导航栏 -->
     <view class="navbar">
       <view class="nav-left" hover-class="nav-hit" @click="getSessions">
@@ -33,6 +34,18 @@
         <view class="message-item" :class="msg.role === 'user' ? 'user-msg' : 'ai-msg'">
           <!-- 消息气泡 -->
           <view class="bubble-wrapper">
+            <!-- 用户发送的图片预览：放在气泡上方，点击可放大 -->
+            <view v-if="msg.role === 'user' && getMessageImages(msg).length" class="user-image-list">
+              <image
+                v-for="(img, imgIndex) in getMessageImages(msg)"
+                :key="imgIndex"
+                class="user-image"
+                :src="img.url"
+                mode="aspectFill"
+                @click="previewMessageImage(msg, imgIndex)"
+              ></image>
+            </view>
+
             <view class="bubble" :class="msg.role === 'user' ? 'user-bubble' : 'ai-bubble'">
               <!-- 失败且没有任何内容：气泡里给一句说明，避免出现空气泡 -->
               <text
@@ -82,6 +95,7 @@
                   v-else-if="msg.renderedHtml"
                   :content="msg.renderedHtml"
                   :tag-style="bubbleTagStyle"
+                  scroll-table
                 />
               </block>
 
@@ -231,7 +245,14 @@
           :key="file.url"
           class="attached-tag"
           @click="inputText = file.filename"
-        >{{ file.filename }}</view>
+        >
+          <text class="attached-tag__name">{{ file.filename }}</text>
+          <view
+            class="attached-tag__close"
+            hover-class="attached-tag__close--hover"
+            @click.stop="removeAttachedFile(file)"
+          >×</view>
+        </view>
       </view>
 
       <!-- 输入框 -->
@@ -263,7 +284,8 @@
           <image class="send-icon" src="/static/send2.png" mode="aspectFit"></image>
         </view>
 
-        <view v-if="showPlusMenu" class="plus-menu-popover">
+        <!-- 菜单内部点击不冒泡到页面根节点，避免操作时把菜单自己关掉 -->
+        <view v-if="showPlusMenu" class="plus-menu-popover" @click.stop>
           <!-- 左侧：操作入口 -->
           <view class="menu-left">
             <view class="menu-item" @click="handleUploadAttachment">
@@ -283,9 +305,16 @@
               <text class="rf-close" @click.stop="showRecentFilesList = false">×</text>
             </view>
             <scroll-view scroll-y class="recent-file-list">
-              <view v-for="(file, index) in recentFiles" :key="index" class="rf-item" @click="selectRecentFile(file)">
+              <view
+                v-for="(file, index) in recentFiles"
+                :key="index"
+                class="rf-item"
+                :class="{ 'is-selected': isFileAttached(file) }"
+                @click="selectRecentFile(file)"
+              >
                 <image class="rf-icon" src="/static/book.png" mode="aspectFit"></image>
                 <text class="rf-name">{{ file.filename }}</text>
+                <text v-if="isFileAttached(file)" class="rf-check">✓</text>
               </view>
               <view v-if="recentFiles.length === 0" class="rf-empty">暂无近期文件</view>
             </scroll-view>
@@ -310,7 +339,7 @@
           <text class="drawer-new" @click="createSessionFromDrawer">新建</text>
         </view>
 
-        <scroll-view class="drawer-body" scroll-y>
+        <scroll-view class="drawer-body" scroll-y @scroll="closeSessionMenu">
           <!-- 空态 -->
           <view v-if="groupedSessions.length === 0" class="drawer-empty">
             <image class="drawer-empty__icon" src="/static/ai.png" mode="aspectFit"></image>
@@ -331,7 +360,13 @@
                 <!-- 只有「今天 / 昨天 / 前天」三组的标题不带时刻，这里才需要补 HH:mm -->
                 <text v-if="session._timeText" class="session-time">{{ session._timeText }}</text>
               </view>
-              <view class="session-more" hover-class="session-more--hover" @click.stop="openSessionMenu(session)">
+              <view
+                :id="'session-more-' + session.id"
+                class="session-more"
+                :class="{ 'is-open': sessionMenuVisible && sessionMenuSession && sessionMenuSession.id === session.id }"
+                hover-class="session-more--hover"
+                @click.stop="openSessionMenu(session)"
+              >
                 <view class="more-dots">
                   <view class="dot"></view>
                   <view class="dot"></view>
@@ -341,6 +376,50 @@
             </view>
           </view>
         </scroll-view>
+      </view>
+
+      <!-- 点空白处收起气泡菜单；透明层在面板之上、气泡之下 -->
+      <view v-if="sessionMenuVisible" class="session-menu-mask" @click.stop="closeSessionMenu" @touchmove.stop.prevent="noop"></view>
+
+      <!-- 「…」气泡菜单：定位由 openSessionMenu 按按钮位置算出来，贴在三个点下方 -->
+      <view
+        v-if="sessionMenuVisible"
+        class="session-menu-popover"
+        :class="'is-' + sessionMenuPlacement"
+        :style="sessionMenuStyle"
+        @click.stop
+      >
+        <view class="session-menu-caret" :style="{ left: sessionMenuCaretLeft }"></view>
+        <view class="session-menu-item is-danger" hover-class="session-menu-item--hover" @click.stop="deleteSession(sessionMenuSession)">删除</view>
+        <view class="session-menu-item" hover-class="session-menu-item--hover" @click.stop="openRenameDialog">重命名</view>
+      </view>
+
+      <!-- 重命名弹窗 -->
+      <view v-if="renameVisible" class="rename-mask" @click.stop="cancelRename" @touchmove.stop.prevent="noop"></view>
+      <view v-if="renameVisible" class="rename-dialog" @click.stop>
+        <view class="rename-title">重命名会话</view>
+        <view class="rename-input-box">
+          <input
+            v-model="renameText"
+            class="rename-input"
+            type="text"
+            maxlength="255"
+            placeholder="请输入会话标题"
+            placeholder-class="rename-placeholder"
+            confirm-type="done"
+            :focus="renameVisible"
+            @confirm="submitRename"
+          />
+        </view>
+        <view class="rename-actions">
+          <view class="rename-btn rename-btn--cancel" hover-class="rename-btn--hover" @click.stop="cancelRename">取消</view>
+          <view
+            class="rename-btn rename-btn--confirm"
+            :class="{ 'is-disabled': renameSubmitting }"
+            hover-class="rename-btn--hover"
+            @click.stop="submitRename"
+          >确定</view>
+        </view>
       </view>
     </view>
   </view>

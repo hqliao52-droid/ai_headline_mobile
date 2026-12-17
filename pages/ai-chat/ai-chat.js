@@ -1,6 +1,11 @@
 import { request } from '@/utils/request.js';
 import { getUserInfo, clearLoginStatus } from '@/utils/user.js';
 import { getReadHistory, MAX_HISTORY_COUNT } from '@/utils/history.js';
+// 近期文件（上传成功后按用户本地保存，逻辑与最近阅读一致）
+import { getRecentFiles, addRecentFile, MAX_RECENT_FILES } from '@/utils/recent-files.js';
+
+// 单次最多可挂在待发送列表里的附件数（与近期文件队列长度保持一致）
+const MAX_ATTACHED_FILES = 6;
 import { streamRequest } from '@/utils/stream-request.js';
 import hljs from 'highlight.js';
 import 'highlight.js/styles/atom-one-light.css';
@@ -32,6 +37,20 @@ export default {
       sessionList: [],
       groupedSessions: [],
 
+      // 会话「…」气泡菜单：贴着被点的三个点弹出
+      sessionMenuVisible: false,
+      sessionMenuSession: null,
+      sessionMenuStyle: { left: '0px', top: '0px' },
+      sessionMenuCaretLeft: '0px',
+      // 气泡在按钮下方（down）还是上方（up）：底部空间不够时翻转
+      sessionMenuPlacement: 'down',
+
+      // 重命名会话弹窗
+      renameVisible: false,
+      renameSession: null,
+      renameText: '',
+      renameSubmitting: false,
+
       inputText: '',
       lastDeletedText: '',
 
@@ -61,7 +80,17 @@ export default {
         li: 'margin:6rpx 0;font-size:30rpx;line-height:1.65;',
 
         pre: 'background:#F1F5FB;padding:16rpx;border-radius:12rpx;overflow-x:auto;margin:10rpx 0;',
-        code: 'font-family:monospace;font-size:26rpx;background:#EAF2FE;color:#0146AD;padding:2rpx 6rpx;border-radius:4rpx;'
+        code: 'font-family:monospace;font-size:26rpx;background:#EAF2FE;color:#0146AD;padding:2rpx 6rpx;border-radius:4rpx;',
+
+        // 表格 / 引用 / 分隔线 / 链接 / 删除线 / 图片
+        table: 'border-collapse:collapse;width:100%;margin:12rpx 0;font-size:26rpx;',
+        th: 'border:1rpx solid #E6ECF5;padding:10rpx 14rpx;background:#F1F5FB;font-weight:600;color:#16202E;',
+        td: 'border:1rpx solid #E6ECF5;padding:10rpx 14rpx;color:#16202E;',
+        blockquote: 'margin:12rpx 0;padding:10rpx 20rpx;border-left:6rpx solid #E6ECF5;background:#F1F5FB;color:#5A6B82;border-radius:8rpx;',
+        hr: 'border:none;border-top:1rpx solid #E6ECF5;margin:20rpx 0;',
+        a: 'color:#2981F0;word-break:break-all;',
+        del: 'color:#9AA8BD;',
+        img: 'max-width:100%;border-radius:12rpx;margin:8rpx 0;'
       },
 
       scrollTop: 0,
@@ -94,14 +123,16 @@ export default {
     // userInfo 可能还残留，这里会一并判掉，避免带着空 token 去请求
     this.loadUserInfo();
     this.loadRecentHistory();
+    this.loadRecentFiles();
     // tab 切换动画：原生 tabBar 没有转场，靠这里给消息区重新播一遍进入动画
     this.tabEnterClass = resolveTabEnterClass('/pages/ai-chat/ai-chat');
     this.$nextTick(() => {
       this.initDefaultSession();
     });
   },
-  onLoad() {
-    this.loadRecentFiles();
+  onHide() {
+    // 切到其它 Tab / 页面时收起「+」菜单，避免回来时还挂在输入框上方
+    this.closePlusMenu();
   },
   onUnload() {
     // 离开页面时断开聊天流，避免后台空跑连接
@@ -114,9 +145,10 @@ export default {
     // 遮罩上的 touchmove.stop.prevent 需要一个空处理器
     noop() {},
 
+    // 「+」菜单：点 + 切换开关；点页面其他任意位置（消息区、输入框、会话等）也收起
     togglePlusMenu() {
       this.showPlusMenu = !this.showPlusMenu;
-      // 如果关闭菜单，同时也关闭右侧文件列表
+      // 收起整个「+」菜单时，右侧近期文件面板也一并复位
       if (!this.showPlusMenu) {
         this.showRecentFilesList = false;
       }
@@ -124,6 +156,12 @@ export default {
     closePlusMenu() {
       this.showPlusMenu = false;
       this.showRecentFilesList = false;
+    },
+    // 页面根节点收到冒泡点击 = 点了菜单和 + 号之外的区域 -> 收起菜单
+    onPageClick() {
+      if (this.showPlusMenu) {
+        this.closePlusMenu();
+      }
     },
     toggleRecentFiles() {
       this.showRecentFilesList = !this.showRecentFilesList;
@@ -138,11 +176,12 @@ export default {
       }
       // 最大上传10MB的文件
       const MAX_FILE_SIZE = 10 * 1024 * 1024;
+      // 待发送附件数量上限：超过 6 个直接提示，不再唤起文件选择器
+      if ((this.attachedFiles || []).length >= MAX_ATTACHED_FILES) {
+        uni.showToast({ title: `最多上传${MAX_ATTACHED_FILES}个附件`, icon: 'none' });
+        return;
+      }
       try {
-        // 先收掉「+」菜单：App 端接下来会跳系统文件管理器，
-        // 菜单一直挂在下面会让人以为按钮没反应
-        this.closePlusMenu();
-
         // 选择文件：各端差异（H5 / 微信 / App 原生选择器）全部收在 utils/choose-file.js 里。
         // 以前这里是三段 #ifdef，App 分支被注释掉且没有任何提示，真机上点「上传附件」
         // 就是静默 return —— 看起来像「唤不起文件系统」，其实是压根没调选择器。
@@ -190,14 +229,14 @@ export default {
           icon: 'success'
         });
 
-        // TODO: 处理上传结果，保存到 this.attachedFiles
-        if (this.attachedFiles) {
-          // 后端没回 filename 时用本地选中的文件名兜底，避免气泡上显示 undefined
-          const file = Object.assign({}, uploadResult || {});
-          if (!file.filename) file.filename = fileName;
-          this.attachedFiles.push(file);
-          this.recentFiles.push(file);
-        }
+        // 上传成功：同时加入「待发送附件」和「近期文件」
+        // 后端没回 filename 时用本地选中的文件名兜底，避免列表 / 气泡上显示 undefined
+        const file = Object.assign({}, uploadResult || {});
+        if (!file.filename) file.filename = fileName;
+        this.attachedFiles.push(file);
+        this.rememberRecentFile(file);
+        // 上传成功即收起「+」菜单，避免文件选完后弹窗还挂在输入框上方
+        this.closePlusMenu();
 
       } catch (err) {
         console.error('上传过程异常:', err);
@@ -220,23 +259,95 @@ export default {
           icon: 'none',
           duration: 3000
         });
-      } finally {
-        // Loading 由 uploadSingleSpeciallyFile 内部负责开关，这里只收菜单
-        this.closePlusMenu();
       }
     },
+    // 读取当前用户的近期文件（按用户隔离，页面刷新 / 重启后仍在）
     loadRecentFiles() {
-      // TODO: 从本地缓存或服务器获取最近使用的5个文件
-      // this.recentFiles = [...];
+      if (this.userInfo && this.userInfo.id) {
+        this.recentFiles = getRecentFiles(this.userInfo.id);
+      } else {
+        this.recentFiles = [];
+      }
+    },
+    // 把上传成功（或选中的）文件记入近期文件：
+    // 有 userId 走本地缓存（与最近阅读一致，最多 5 条、按 url 去重）；
+    // 极端情况下拿不到 userId 时至少保留在当前页面内存里
+    rememberRecentFile(file) {
+      if (!file || !file.url) return;
+      if (this.userInfo && this.userInfo.id) {
+        this.recentFiles = addRecentFile(file, this.userInfo.id);
+      } else {
+        const rest = (this.recentFiles || []).filter(item => item && String(item.url) !== String(file.url));
+        this.recentFiles = [file, ...rest].slice(0, MAX_RECENT_FILES);
+      }
+    },
+    // 判断某个文件（通常来自近期文件列表）是否已经选中、会随下一条消息发送
+    isFileAttached(file) {
+      if (!file || !file.url) return false;
+      return (this.attachedFiles || []).some(
+        item => item && String(item.url) === String(file.url)
+      );
     },
     selectRecentFile(file) {
-      console.log('选中近期文件:', file);
-      // TODO: 将文件添加到待发送列表或直接作为上下文
-      uni.showToast({
-        title: `已选择: ${file.filename}`,
-        icon: 'none'
-      });
-      this.closePlusMenu();
+      if (!file || !file.url) {
+        uni.showToast({ title: '文件信息异常，请重新上传', icon: 'none' });
+        return;
+      }
+      // 直接复用已上传的 url，不再重复上传一次
+      if (this.isFileAttached(file)) {
+        uni.showToast({ title: '该文件已在附件中', icon: 'none' });
+        return;
+      }
+      if ((this.attachedFiles || []).length >= MAX_ATTACHED_FILES) {
+        uni.showToast({ title: `最多添加${MAX_ATTACHED_FILES}个附件`, icon: 'none' });
+        return;
+      }
+      this.attachedFiles = [
+        ...(this.attachedFiles || []),
+        { filename: file.filename || '', url: file.url }
+      ];
+      uni.showToast({ title: '已添加到附件', icon: 'none' });
+    },
+    // 点附件标签上的 ×：只从「即将发送的附件」中移除；
+    // 近期文件的历史记录仍然保留，列表里的选中高亮会随之取消
+    removeAttachedFile(file) {
+      if (!file || !file.url) return;
+      this.attachedFiles = (this.attachedFiles || []).filter(
+        item => item && String(item.url) !== String(file.url)
+      );
+    },
+
+    // 是否是图片附件：按文件名 / URL 后缀判断（先去掉 ?query / #hash）
+    isImageFile(file) {
+      if (!file) return false;
+      const name = file.filename || file.url || '';
+      const clean = String(name).split('?')[0].split('#')[0].toLowerCase();
+      return /\.(png|jpe?g|gif|webp|bmp)$/.test(clean);
+    },
+
+    // 用户消息里带的图片附件（发送后显示在消息气泡上方）
+    getMessageImages(msg) {
+      if (!msg || msg.role !== 'user') return [];
+      const source = Array.isArray(msg._fileItems)
+        ? msg._fileItems
+        : (Array.isArray(msg.files) ? msg.files : (Array.isArray(msg._files) ? msg._files : []));
+
+      return source
+        .map(item => {
+          if (!item) return null;
+          if (typeof item === 'string') return { filename: '', url: item };
+          return { filename: item.filename || '', url: item.url || item.filename || '' };
+        })
+        .filter(item => item && item.url && this.isImageFile(item));
+    },
+
+    // 点击气泡上方的图片预览：全屏查看，支持左右切换多张
+    previewMessageImage(msg, index) {
+      const images = this.getMessageImages(msg);
+      if (!images.length) return;
+      const urls = images.map(item => item.url);
+      const current = urls[index] || urls[0];
+      uni.previewImage({ urls, current });
     },
 
     toggleNewsSelection(item) {
@@ -260,6 +371,7 @@ export default {
       this.selectedNewsIds = [];
     },
     clearInputWithBackup() {
+      this.closePlusMenu();
       if (!this.inputText) return;
 
       // 1. 备份当前内容
@@ -276,6 +388,7 @@ export default {
       });
     },
     clearInputWithbackUpBar() {
+      this.closePlusMenu();
       if (!this.lastDeletedText) return;
       this.lastDeletedText = "";
 
@@ -301,9 +414,9 @@ export default {
       }
     },
 
-    // 简易 Markdown -> HTML（只覆盖你当前需求：加粗、换行、编号列表/列表项）
-    // 在 renderMarkdownToHtml 方法中，修改代码块和Mermaid的处理逻辑
-
+    // Markdown -> HTML（手写轻量实现，产物交给 u-parse 渲染）
+    // 支持：标题 / 有序&无序列表（含续行）/ 表格 / 引用 / 分隔线 /
+    //       加粗 / 斜体 / 粗斜体 / 删除线 / 行内代码 / 链接 / 图片 / 代码块(hljs) / mermaid 占位
     renderMarkdownToHtml(md) {
       if (!md) return '';
 
@@ -312,36 +425,25 @@ export default {
         .replace(/\[\[ERROR\]\]/g, '')
         .replace(/\r\n/g, '\n');
 
-      // 存储提取的代码块
       const codeBlocks = [];
       const mermaidBlocks = [];
-
       let processed = src;
 
-      // 1. 提取Mermaid代码块 - 修复正则表达式，正确匹配结束标记
-      processed = processed.replace(/```mermaid\s*\n([\s\S]*?)```/g, (match, code) => {
+      // 1. 提取 Mermaid 代码块（小程序端渲染不了图表，先展示源码占位）
+      processed = processed.replace(/```mermaid[ \t]*\n([\s\S]*?)```/g, (match, code) => {
         const id = `MERMAID_${mermaidBlocks.length}`;
-        // 去除可能的尾部空白，但保留缩进
         const cleanCode = code.replace(/\n+$/, '').trimEnd();
-        mermaidBlocks.push({
-          id,
-          code: cleanCode
-        });
-        // 返回一个占位符，用特殊标记包裹
+        mermaidBlocks.push({ id, code: cleanCode });
         return `\n<!--MERMAID_START--><div class="mermaid-placeholder" data-mermaid-id="${id}">${this.escapeHtml(cleanCode)}</div><!--MERMAID_END-->\n`;
       });
 
-      // 2. 提取普通代码块 - 同样修复正则表达式
-      processed = processed.replace(/```(\w*)\s*\n([\s\S]*?)```/g, (match, lang, code) => {
-        // 跳过mermaid（已经在上面处理了）
-        if (lang.toLowerCase() === 'mermaid') {
-          return match;
-        }
+      // 2. 提取普通代码块；语言名允许 + # - .（c++ / objective-c / c# 等）
+      processed = processed.replace(/```([\w+#.-]*)[ \t]*\n([\s\S]*?)```/g, (match, lang, code) => {
+        if (lang.toLowerCase() === 'mermaid') return match;
 
         const id = `CODE_${codeBlocks.length}`;
         const cleanCode = code.replace(/\n+$/, '').trimEnd();
 
-        // 高亮处理
         let highlightedCode = '';
         if (lang && hljs.getLanguage(lang)) {
           try {
@@ -353,123 +455,232 @@ export default {
           highlightedCode = this.escapeHtml(cleanCode);
         }
 
-        codeBlocks.push({
-          id,
-          lang: lang || 'text',
-          code: cleanCode,
-          highlighted: highlightedCode
-        });
+        codeBlocks.push({ id, lang: lang || 'text', code: cleanCode, highlighted: highlightedCode });
 
         return `\n<!--CODEBLOCK_START--><div class="code-block-wrapper" data-code-id="${id}">
           <div class="code-block-header">
             <span class="code-lang">${lang || 'text'}</span>
-            <span class="code-copy-btn" data-code="${this.escapeHtml(cleanCode).replace(/"/g, '&quot;')}">复制</span>
+            <span class="code-copy-btn" data-code="${this.escapeHtml(cleanCode)}">复制</span>
           </div>
           <pre><code class="hljs ${lang ? 'language-' + lang : ''}">${highlightedCode}</code></pre>
         </div><!--CODEBLOCK_END-->\n`;
       });
 
-      // 3. 处理行内代码（注意：不要影响已处理的代码块）
-      processed = processed.replace(/(?<!`)`([^`\n]+)`(?!`)/g, '<code inline>$1</code>');
+      // 注意：行内代码放在 renderInline 里处理（先转义、后插标签）。
+      // 不在这里全局替换——否则会污染代码块内容，且插入的标签会被二次转义。
 
-      // 4. 处理其他Markdown元素
+      // 3. 逐行解析
       const lines = processed.split('\n');
-      let out = [];
-      let inOl = false;
-      let inBlock = false; // 标记是否在特殊块中
+      const out = [];
+      let listType = null;   // 'ol' | 'ul'
+      let liOpen = false;
+      let inBlock = false;   // 是否处于代码块 / mermaid 占位 HTML 内部
+      let inQuote = false;
+      let tableRows = null;
+
+      const closeLi = () => {
+        if (liOpen) { out.push('</li>'); liOpen = false; }
+      };
+      const closeList = () => {
+        if (listType) {
+          closeLi();
+          out.push(listType === 'ol' ? '</ol>' : '</ul>');
+          listType = null;
+        }
+      };
+      const closeQuote = () => {
+        if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+      };
+      const splitRow = (line) => {
+        let s = line.trim();
+        if (s.startsWith('|')) s = s.slice(1);
+        if (s.endsWith('|')) s = s.slice(0, -1);
+        return s.split('|').map(c => c.trim());
+      };
+      const isSepRow = (line) => {
+        if (!line.includes('-') || !line.includes('|')) return false;
+        const cells = splitRow(line);
+        return cells.length > 0 && cells.every(c => /^:?-+:?$/.test(c));
+      };
+      const flushTable = () => {
+        if (!tableRows) return;
+        const rows = tableRows;
+        tableRows = null;
+        // 必须有「表头 + 分隔行」才算表格，否则按普通段落兜底
+        if (rows.length < 2 || !isSepRow(rows[1])) {
+          rows.forEach(r => out.push('<p>' + this.renderInline(r) + '</p>'));
+          return;
+        }
+        const aligns = splitRow(rows[1]).map(c => {
+          const left = c.startsWith(':');
+          const right = c.endsWith(':');
+          if (left && right) return 'center';
+          if (right) return 'right';
+          return 'left';
+        });
+        const cellStyle = i => `text-align:${aligns[i] || 'left'}`;
+        const header = splitRow(rows[0]);
+        let html = '<table><thead><tr>';
+        header.forEach((c, i) => { html += `<th style="${cellStyle(i)}">${this.renderInline(c)}</th>`; });
+        html += '</tr></thead><tbody>';
+        rows.slice(2).forEach(r => {
+          const cells = splitRow(r);
+          html += '<tr>';
+          header.forEach((_, i) => { html += `<td style="${cellStyle(i)}">${this.renderInline(cells[i] || '')}</td>`; });
+          html += '</tr>';
+        });
+        html += '</tbody></table>';
+        out.push(html);
+      };
+      const closeAll = () => { flushTable(); closeList(); closeQuote(); };
+
+      const isOrderedItem = l => /^\s*\d+[.)]\s+/.test(l);
+      const isUnorderedItem = l => /^\s*[-*+]\s+/.test(l);
+      const isHr = l => /^\s{0,3}((\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/.test(l);
 
       for (let i = 0; i < lines.length; i++) {
         const rawLine = lines[i];
 
-        // 检查是否是特殊块的开始/结束标记
+        // 代码块 / mermaid 占位 HTML：原样透传
         if (rawLine.includes('<!--MERMAID_START-->') || rawLine.includes('<!--CODEBLOCK_START-->')) {
-          // 如果在列表中，先闭合
-          if (inOl) {
-            inOl = false;
-            out.push('</ol>');
-          }
+          closeAll();
           inBlock = true;
-          // 移除注释标记，保留实际内容
-          const cleanLine = rawLine.replace(/<!--(?:MERMAID|CODEBLOCK)_START-->/g, '');
-          out.push(cleanLine);
+          out.push(rawLine.replace(/<!--(?:MERMAID|CODEBLOCK)_START-->/g, ''));
           continue;
         }
-
         if (rawLine.includes('<!--MERMAID_END-->') || rawLine.includes('<!--CODEBLOCK_END-->')) {
-          const cleanLine = rawLine.replace(/<!--(?:MERMAID|CODEBLOCK)_END-->/g, '');
-          out.push(cleanLine);
+          out.push(rawLine.replace(/<!--(?:MERMAID|CODEBLOCK)_END-->/g, ''));
           inBlock = false;
           continue;
         }
+        if (inBlock) { out.push(rawLine); continue; }
 
-        // 如果当前在代码块中，直接输出
-        if (inBlock) {
-          out.push(rawLine);
-          continue;
-        }
-
-        // 标题处理
-        const headerMatch = rawLine.match(/^(\#{1,6})\s+(.*)$/);
-        if (headerMatch) {
-          if (inOl) {
-            inOl = false;
-            out.push('</ol>');
-          }
-          const level = headerMatch[1].length;
-          const content = this.renderInline(headerMatch[2]);
-          out.push(`<h${level}>${content}</h${level}>`);
-          continue;
-        }
-
-        // 有序列表处理
         const line = rawLine || '';
-        const m = line.match(/^\s*(\d+)\.\s+(.*)$/);
-        if (m) {
-          if (!inOl) {
-            inOl = true;
-            out.push('<ol>');
-          }
-          const content = m[2] ?? '';
-          out.push('<li>' + this.renderInline(content) + '</li>');
+
+        // 表格：当前行含 | 且下一行是分隔行 → 开始收集；收集期间持续吃含 | 的行
+        if (tableRows) {
+          if (line.trim() && line.includes('|')) { tableRows.push(line); continue; }
+          flushTable();
+        } else if (line.includes('|') && i + 1 < lines.length && isSepRow(lines[i + 1])) {
+          closeList(); closeQuote();
+          tableRows = [line];
           continue;
         }
 
-        // 空行处理
+        // 分隔线（先于列表判断，避免 '- - -' 被当成列表项）
+        if (isHr(line)) {
+          closeList(); closeQuote();
+          out.push('<hr/>');
+          continue;
+        }
+
+        // 标题
+        const headerMatch = line.match(/^(\#{1,6})\s+(.*)$/);
+        if (headerMatch) {
+          closeList(); closeQuote();
+          const level = headerMatch[1].length;
+          out.push(`<h${level}>${this.renderInline(headerMatch[2])}</h${level}>`);
+          continue;
+        }
+
+        // 引用块
+        const quoteMatch = line.match(/^\s{0,3}>\s?(.*)$/);
+        if (quoteMatch) {
+          closeList();
+          if (!inQuote) { out.push('<blockquote>'); inQuote = true; }
+          out.push('<p>' + this.renderInline(quoteMatch[1]) + '</p>');
+          continue;
+        }
+        closeQuote();
+
+        // 有序列表：用源序号作为 start，续行/空行不再把编号打断重启
+        const om = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+        if (om) {
+          if (listType !== 'ol') {
+            closeList();
+            out.push(`<ol start="${parseInt(om[1], 10)}">`);
+            listType = 'ol';
+          }
+          closeLi();
+          out.push('<li>' + this.renderInline(om[2] ?? ''));
+          liOpen = true;
+          continue;
+        }
+
+        // 无序列表
+        const um = line.match(/^\s*[-*+]\s+(.*)$/);
+        if (um) {
+          if (listType !== 'ul') {
+            closeList();
+            out.push('<ul>');
+            listType = 'ul';
+          }
+          closeLi();
+          out.push('<li>' + this.renderInline(um[1] ?? ''));
+          liOpen = true;
+          continue;
+        }
+
+        // 列表项的缩进续行：并入上一个 li，不打断列表
+        if (listType && liOpen && /^\s{2,}\S/.test(line)) {
+          out[out.length - 1] += '<br/>' + this.renderInline(line.trim());
+          continue;
+        }
+
+        // 空行
         if (!line.trim()) {
-          if (inOl) {
-            inOl = false;
-            out.push('</ol>');
+          if (listType) {
+            // 下一个非空行仍是列表项 / 续行时保持列表打开，避免编号重启
+            let j = i + 1;
+            while (j < lines.length && !lines[j].trim()) j++;
+            const next = lines[j] || '';
+            if (!(isOrderedItem(next) || isUnorderedItem(next) || /^\s{2,}\S/.test(next))) {
+              closeList();
+            }
+          } else if (out.length && out[out.length - 1] !== '<br/>') {
+            out.push('<br/>');
           }
-          out.push('<br/>');
           continue;
         }
 
-        // 非列表行
-        if (inOl) {
-          inOl = false;
-          out.push('</ol>');
-        }
-
+        // 普通段落
+        closeList();
         out.push('<p>' + this.renderInline(line) + '</p>');
       }
 
-      if (inOl) out.push('</ol>');
-
+      flushTable();
+      closeList();
+      closeQuote();
       return out.join('');
     },
 
     /**
-     * 行内元素渲染
+     * 行内元素渲染：先转义、后插标签，避免插入的标签被二次转义
      */
     renderInline(text) {
       if (!text) return '';
-      let t = text;
-      // 先转义HTML
-      t = this.escapeHtml(t);
-      // 加粗：**text**
+      let t = this.escapeHtml(text);
+
+      // 行内代码：先抽取保护，避免代码内容被加粗/斜体/链接规则改动
+      const codes = [];
+      t = t.replace(/`([^`]+)`/g, (m, code) => {
+        codes.push(code);
+        return `\uE000${codes.length - 1}\uE001`;
+      });
+
+      // 图片 ![alt](url)（放在链接前，否则 ! 会被留在外面）
+      t = t.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, '<img src="$2" alt="$1" />');
+      // 链接 [text](url)：u-parse 处理点击（H5 打开 / 小程序复制链接）
+      t = t.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2">$1</a>');
+
+      // 粗斜体 → 加粗 → 斜体 → 删除线
+      t = t.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
       t = t.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-      // 斜体：*text*
       t = t.replace(/\*(.+?)\*/g, '<em>$1</em>');
+      t = t.replace(/~~(.+?)~~/g, '<del>$1</del>');
+
+      // 还原行内代码
+      t = t.replace(/\uE000(\d+)\uE001/g, (m, i) => `<code inline>${codes[Number(i)]}</code>`);
       return t;
     },
 
@@ -712,6 +923,7 @@ export default {
         user_id: parseInt(this.userInfo.id),
         session_id: this.currentSessionId || 0,
         news_ids: userMsg._newsIds || [],
+        news_titles: userMsg._newsTitles || userMsg.llm_refer_data || [],
         files: userMsg._files || []
       }, index);
     },
@@ -754,9 +966,17 @@ export default {
       const llm_refer_data = this.getReferencedTitles();
       const newsIds = [...this.selectedNewsIds]; // 拷贝一份用于发送
       // 附件上传结果形如 { filename, url }，后端 files 字段只收地址列表
-      const files = (this.attachedFiles || [])
+      const attached = this.attachedFiles || [];
+      const files = attached
         .map(item => (item && (item.url || item.filename)) || '')
         .filter(Boolean);
+      // 保留文件名 + 地址，供消息气泡上方的图片预览使用（files 里只有地址）
+      const fileItems = attached
+        .map(item => ({
+          filename: (item && item.filename) || '',
+          url: (item && (item.url || item.filename)) || ''
+        }))
+        .filter(item => !!item.url);
 
       const now = new Date();
       const dateLabel = this.dateLabelOf(now);
@@ -767,10 +987,13 @@ export default {
         content: content,
         created_time: this.formatMessageTime(now),
         _dateLabel: dateLabel,
-        // 供「重新生成」复用上一轮提问的参数
+        // 供「重新生成」「重试」复用上一轮的引用参数
         _newsIds: newsIds,
+        _newsTitles: llm_refer_data,
         _files: files,
+        _fileItems: fileItems,
         llm_refer_data: llm_refer_data,
+        llm_refer_data_id: newsIds,
         isReferencesExpanded: false
       };
       this.messageList.push(userMsg);
@@ -811,11 +1034,14 @@ export default {
       this.scrollToBottom();
 
       // 3. 建立 WebSocket，连上后把 ChatMsg 发过去，随后逐帧接收回答
+      // news_titles 与 news_ids 一起发：后端把标题存进 llm_refer_data，
+      // 刷新后从历史消息里才能还原「参考了 N 篇文章」
       this.startChatStream({
         query: content,
         user_id: parseInt(this.userInfo.id),
         session_id: this.currentSessionId || 0,
         news_ids: newsIds,
+        news_titles: llm_refer_data,
         files: files
       }, aiIndex);
     },
@@ -827,9 +1053,13 @@ export default {
     },
     getReferencedTitles() {
       if (!this.selectedNewsIds.length) return [];
-      return this.recentHistory
-        .filter(item => this.selectedNewsIds.includes(item.id))
-        .map(item => item.title);
+      // 按用户勾选的先后顺序返回标题，和 news_ids 的顺序保持一致：
+      // 界面上角标 1/2/3 的编号就是勾选顺序，引用列表也照这个顺序读更自然
+      return this.selectedNewsIds
+        .map(id => (this.recentHistory || []).find(item => item && String(item.id) === String(id)))
+        .filter(Boolean)
+        .map(item => item.title)
+        .filter(title => !!title);
     },
 
     // ---- 消息操作行 ----
@@ -919,6 +1149,7 @@ export default {
         user_id: parseInt(this.userInfo.id),
         session_id: this.currentSessionId || 0,
         news_ids: userMsg._newsIds || [],
+        news_titles: userMsg._newsTitles || userMsg.llm_refer_data || [],
         files: userMsg._files || []
       }, aiMsgIndex);
     },
@@ -1158,7 +1389,7 @@ export default {
 
     async getSessions() {
       if (this.showSidebar) {
-        this.showSidebar = false;
+        this.closeSidebar();
         return;
       }
 
@@ -1230,12 +1461,16 @@ export default {
     },
     // --- 点击蒙版或会话项关闭侧边栏 ---
     closeSidebar() {
+      // 收起抽屉时把气泡菜单和重命名弹窗一起收掉，避免下次打开还残留
+      this.closeSessionMenu();
+      if (this.renameVisible) this.cancelRename();
       this.showSidebar = false;
     },
 
     // --- 点击某个会话 ---
     async selectSession(session) {
       if (!session) return;
+      this.closeSessionMenu();
 
       // 点当前会话：只收起抽屉，不重载（避免打断正在流式输出的回答）
       if (session.id === this.currentSessionId) {
@@ -1274,18 +1509,183 @@ export default {
       }
     },
 
-    // --- 会话项「…」菜单 ---
+    // --- 会话项「…」气泡菜单 ---
+    // 气泡贴着被点的「…」弹出：用 selectorQuery 量出按钮位置，默认放在按钮下方；
+    // 下方空间不够时（列表靠底部的项）翻到按钮上方，避免被 tabBar / 屏幕底边裁掉。
+    // 三端统一走查询，不依赖各端点击事件坐标的差异。
     openSessionMenu(session) {
-      uni.showActionSheet({
-        itemList: ['删除会话'],
-        success: res => {
-          if (res.tapIndex === 0) this.deleteSession(session);
+      if (!session) return;
+      // 这个点击带了 .stop，不会冒泡到页面根节点，这里手动收起「+」菜单
+      this.closePlusMenu();
+
+      // 再点同一个「…」= 收起
+      if (this.sessionMenuVisible && this.sessionMenuSession && this.sessionMenuSession.id === session.id) {
+        this.closeSessionMenu();
+        return;
+      }
+
+      const rpx = n => uni.upx2px(n);
+      const winInfo = uni.getWindowInfo ? uni.getWindowInfo() : uni.getSystemInfoSync();
+      const windowWidth = winInfo.windowWidth;
+      const windowHeight = winInfo.windowHeight;
+      const popWidth = rpx(208);
+      const gap = rpx(12);
+      // 气泡高度：上下 padding 8rpx*2 + 两项 76rpx*2 + 中间分隔线 1rpx ≈ 170rpx
+      const popHeight = rpx(170);
+
+      // 查询是异步的：连点不同「…」时，只认最后一次查询的结果
+      const seq = (this._sessionMenuSeq = (this._sessionMenuSeq || 0) + 1);
+
+      const applyPosition = (rect, panelRect) => {
+        if (this._sessionMenuSeq !== seq) return;
+
+        if (!rect) {
+          // 量不到（极端情况）：退回到抽屉上部，至少别让气泡跑到屏幕外
+          this.sessionMenuStyle = { left: rpx(40) + 'px', top: rpx(200) + 'px' };
+          this.sessionMenuCaretLeft = rpx(120) + 'px';
+          this.sessionMenuPlacement = 'down';
+          this.sessionMenuSession = session;
+          this.sessionMenuVisible = true;
+          return;
         }
+
+        // 气泡右缘贴齐按钮右缘，并留一点余量；超出屏幕时再夹回来
+        let left = rect.right - popWidth + rpx(8);
+        left = Math.max(rpx(8), Math.min(left, windowWidth - popWidth - rpx(8)));
+
+        // 可用边界：优先用抽屉面板的实际区域（H5 的 tabBar 会占掉底部一段，
+        // 直接用 windowHeight 会把气泡放进 tabBar 下面被挡住）
+        const boundaryTop = panelRect && typeof panelRect.top === 'number' ? panelRect.top : 0;
+        const boundaryBottom = panelRect && typeof panelRect.bottom === 'number'
+          ? panelRect.bottom
+          : (windowHeight || 0);
+        const edge = rpx(8);
+
+        // 默认在按钮下方；放不下就翻到按钮上方
+        let placement = 'down';
+        let top = rect.bottom + gap;
+        if (top + popHeight > boundaryBottom - edge) {
+          const above = rect.top - gap - popHeight;
+          if (above >= boundaryTop + edge) {
+            placement = 'up';
+            top = above;
+          } else {
+            // 上下都放不下（极端）：哪边空间大放哪边，再夹回边界内
+            const spaceBelow = boundaryBottom - edge - (rect.bottom + gap);
+            const spaceAbove = (rect.top - gap) - (boundaryTop + edge);
+            if (spaceAbove > spaceBelow) {
+              placement = 'up';
+              top = Math.max(boundaryTop + edge, rect.top - gap - popHeight);
+            } else {
+              top = Math.min(rect.bottom + gap, boundaryBottom - edge - popHeight);
+            }
+          }
+        }
+
+        // 小三角对准「…」按钮中心，限制在气泡宽度内
+        const buttonCenter = rect.left + rect.width / 2;
+        let caretLeft = buttonCenter - left;
+        caretLeft = Math.max(rpx(20), Math.min(caretLeft, popWidth - rpx(20)));
+
+        this.sessionMenuStyle = { left: left + 'px', top: top + 'px' };
+        this.sessionMenuCaretLeft = caretLeft + 'px';
+        this.sessionMenuPlacement = placement;
+        this.sessionMenuSession = session;
+        this.sessionMenuVisible = true;
+      };
+
+      const query = uni.createSelectorQuery();
+      query.select('#session-more-' + session.id).boundingClientRect();
+      query.select('.drawer-panel').boundingClientRect();
+      query.exec(results => {
+        const rect = results && results[0];
+        const panelRect = results && results[1];
+        applyPosition(rect, panelRect);
       });
+    },
+
+    closeSessionMenu() {
+      // 让未返回的查询失效，避免关掉后又被迟到的回调弹出来
+      this._sessionMenuSeq = (this._sessionMenuSeq || 0) + 1;
+      this.sessionMenuVisible = false;
+      this.sessionMenuSession = null;
+    },
+
+    // 气泡里点「重命名」：收起气泡，打开重命名弹窗
+    openRenameDialog() {
+      const session = this.sessionMenuSession;
+      this.closeSessionMenu();
+      if (!session) return;
+      this.renameSession = session;
+      this.renameText = session.session_topic || '';
+      this.renameVisible = true;
+    },
+
+    cancelRename() {
+      this.renameVisible = false;
+      this.renameSession = null;
+      this.renameText = '';
+      this.renameSubmitting = false;
+    },
+
+    // 重命名会话：PUT /session/rename_session，返回重命名后的完整会话对象（含刷新后的 update_time）
+    async submitRename() {
+      if (this.renameSubmitting) return;
+
+      const session = this.renameSession;
+      if (!session || !session.id) return;
+
+      const topic = (this.renameText || '').trim();
+      if (!topic) {
+        uni.showToast({ title: '请输入会话标题', icon: 'none' });
+        return;
+      }
+      if (topic.length > 255) {
+        uni.showToast({ title: '标题最多 255 个字', icon: 'none' });
+        return;
+      }
+      // 没改动就不用请求
+      if (topic === (session.session_topic || '').trim()) {
+        this.cancelRename();
+        return;
+      }
+
+      this.renameSubmitting = true;
+      showLoading('保存中...');
+      try {
+        const res = await request({
+          url: '/session/rename_session',
+          method: 'PUT',
+          data: { session_id: session.id, session_topic: topic }
+        });
+
+        if (res && (res.code === 200 || res.code === '200')) {
+          const updated = res.data && typeof res.data === 'object' ? res.data : {};
+          // 合并后端返回的完整会话对象：update_time 变了，会话可能换到别的日期分组/顺序
+          const merged = (this.sessionList || []).map(item => (
+            item.id === session.id ? { ...item, ...updated, session_topic: updated.session_topic || topic } : item
+          ));
+          this.sessionList = this.sortSessionsByTime(merged);
+          this.groupSessionsByDate(this.sessionList);
+          uni.showToast({ title: '已重命名', icon: 'none' });
+          this.cancelRename();
+        } else {
+          uni.showToast({ title: (res && res.msg) || '重命名失败', icon: 'none' });
+        }
+      } catch (err) {
+        console.error('Rename Session Error:', err);
+        if (!(err && err.isAuthError)) {
+          uni.showToast({ title: '重命名失败', icon: 'none' });
+        }
+      } finally {
+        hideLoading();
+        this.renameSubmitting = false;
+      }
     },
 
     // 删除会话：/delete_sessions（DELETE，body: { session_ids: [] }）
     async deleteSession(session) {
+      this.closeSessionMenu();
       if (!session || !session.id) return;
 
       const topic = session.session_topic || '未命名会话';
@@ -1397,6 +1797,51 @@ export default {
           created_time: this.formatMessageTime(rawTime),
           _dateLabel: this.dateLabelOf(rawTime)
         };
+        if (m.role === 'user') {
+          // 引用文章：后端现在会存 llm_refer_data（标题）和 llm_refer_data_id（ID），
+          // 这里做一次归一化，模板和「重新生成 / 重试」都依赖这两个数组。
+          const referTitles = Array.isArray(m.llm_refer_data)
+            ? m.llm_refer_data.filter(t => typeof t === 'string' && t.trim())
+            : [];
+          const referIds = Array.isArray(m.llm_refer_data_id) ? m.llm_refer_data_id : [];
+
+          decorated.llm_refer_data = referTitles;
+          decorated.llm_refer_data_id = referIds;
+          decorated._newsIds = referIds.slice();
+          decorated._newsTitles = referTitles.slice();
+          decorated.isReferencesExpanded = false;
+
+          // 历史消息的附件：后端若返回 files（地址列表或 {filename,url}），
+          // 统一成 _fileItems，气泡上方的图片预览即可复用同一套渲染逻辑
+          const historyFiles = Array.isArray(m.files)
+            ? m.files
+            : (Array.isArray(m.file_items) ? m.file_items : []);
+          const fileItems = historyFiles
+            .map(item => {
+              if (!item) return null;
+              if (typeof item === 'string') return { filename: '', url: item };
+              return { filename: item.filename || '', url: item.url || item.filename || '' };
+            })
+            .filter(item => item && item.url);
+          decorated._fileItems = fileItems;
+          decorated._files = fileItems.map(item => item.url);
+
+          // 存量消息兜底：协议加 news_titles 之前发出的消息只有 ID。
+          // 如果本地「最近阅读」还能按 ID 找到全部标题，就顺手还原出来；
+          // 找不到就保持空，不显示半截引用信息。
+          if (!referTitles.length && referIds.length) {
+            const localTitles = referIds.map(id => {
+              const hit = (this.recentHistory || []).find(
+                item => item && String(item.id) === String(id)
+              );
+              return hit && hit.title ? hit.title : '';
+            });
+            if (localTitles.every(title => !!title)) {
+              decorated.llm_refer_data = localTitles;
+              decorated._newsTitles = localTitles.slice();
+            }
+          }
+        }
         if (m.role === 'assistant') {
           decorated.renderedHtml = this.renderMarkdownToHtml(m.content || '');
           decorated.feedback = '';
